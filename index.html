@@ -1,0 +1,603 @@
+# arbitrade-binance-style
+
+Repository ready-to-upload to GitHub. Drag & drop the files below into your repo (or copy-paste). This package contains a simple **Flask backend** (exchange-like futures PVP with funding + exchange fees) and a **static frontend** (GitHub Pages friendly) that connects to the backend.
+
+---
+
+## File tree
+
+```
+arbitrade-binance-style/
+├─ backend/
+│  ├─ app.py
+│  ├─ requirements.txt
+│  └─ .env.example
+├─ frontend/
+│  ├─ index.html
+│  ├─ style.css
+│  └─ script.js
+└─ README.md
+```
+
+---
+
+\--- backend/app.py ---
+
+```python
+# backend/app.py
+import os
+import datetime
+from decimal import Decimal
+from dotenv import load_dotenv
+from flask import Flask, request, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from flask_bcrypt import Bcrypt
+from flask_jwt_extended import (
+    JWTManager, create_access_token, jwt_required, get_jwt_identity
+)
+from flask_cors import CORS
+import requests
+
+load_dotenv()
+
+app = Flask(__name__)
+CORS(app)
+
+# Config
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URL', 'sqlite:///database.db')
+app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET', 'supersecret')
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+# Init
+db = SQLAlchemy(app)
+bcrypt = Bcrypt(app)
+jwt = JWTManager(app)
+
+# Business config from env
+FEE_RATE = Decimal(os.getenv('FEE_RATE', '0.0005'))      # exchange fee (0.05%) charged on open/close
+FUNDING_INTERVAL_SEC = int(os.getenv('FUNDING_INTERVAL_SEC', '60'))  # for demo: funding every 60s
+FUNDING_MAX_RATE = Decimal(os.getenv('FUNDING_MAX_RATE', '0.01'))  # cap 1%
+MIN_DEPOSIT_USDT = Decimal(os.getenv('MIN_DEPOSIT_USDT', '1'))
+DEPOSIT_ADDRESS = os.getenv('DEPOSIT_ADDRESS', '0x0dc6ae5d05cd467fbef77cca8d52cde72939313d')
+BINANCE_TICKER = os.getenv('BINANCE_TICKER', 'https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT')
+
+# ------------------ Models ------------------
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(200), nullable=False)
+    balance = db.Column(db.Numeric(20, 8), default=0)
+
+class Position(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    side = db.Column(db.String(6), nullable=False)  # LONG or SHORT
+    notional = db.Column(db.Numeric(20, 8), nullable=False)  # USD value of position
+    leverage = db.Column(db.Integer, nullable=False)
+    entry_price = db.Column(db.Numeric(20, 8), nullable=False)
+    margin = db.Column(db.Numeric(20, 8), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+    status = db.Column(db.String(10), default='open')
+
+class ExchangeRevenue(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    total_fee = db.Column(db.Numeric(30,8), default=0)
+
+class FundingHistory(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    funding_rate = db.Column(db.Numeric(18,10))
+    direction = db.Column(db.String(10))
+    created_at = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+
+# ------------------ Helpers ------------------
+
+def dec(x):
+    return Decimal(str(x))
+
+def get_btc_price():
+    try:
+        r = requests.get(BINANCE_TICKER, timeout=8)
+        r.raise_for_status()
+        return dec(r.json().get('price'))
+    except Exception:
+        # fallback: use a small stable value so demo doesn't crash
+        return dec('60000')
+
+# ------------------ Auth ------------------
+@app.route('/api/register', methods=['POST'])
+def register():
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip()
+    password = (data.get('password') or '').strip()
+    if not username or not password:
+        return jsonify({'ok': False, 'msg': 'username & password required'}), 400
+    if User.query.filter_by(username=username).first():
+        return jsonify({'ok': False, 'msg': 'username exists'}), 400
+    pw_hash = bcrypt.generate_password_hash(password).decode('utf-8')
+    u = User(username=username, password_hash=pw_hash)
+    db.session.add(u)
+    db.session.commit()
+    return jsonify({'ok': True, 'msg': 'registered'})
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    data = request.get_json() or {}
+    username = (data.get('username') or '').strip()
+    password = (data.get('password') or '').strip()
+    u = User.query.filter_by(username=username).first()
+    if not u or not bcrypt.check_password_hash(u.password_hash, password):
+        return jsonify({'ok': False, 'msg': 'invalid credentials'}), 401
+    token = create_access_token(identity=u.id, expires_delta=datetime.timedelta(days=1))
+    return jsonify({'ok': True, 'token': token, 'balance': str(u.balance)})
+
+# ------------------ Deposit (simple) ------------------
+@app.route('/api/deposit/request', methods=['POST'])
+@jwt_required()
+def deposit_request():
+    # For frontend: returns the deposit address & minimum
+    return jsonify({'ok': True, 'address': DEPOSIT_ADDRESS, 'min': str(MIN_DEPOSIT_USDT)})
+
+@app.route('/api/deposit/credit', methods=['POST'])
+@jwt_required()
+def deposit_credit():
+    # For demo: manual credit endpoint. In production, use blockchain/Arbiscan verification.
+    data = request.get_json() or {}
+    amount = dec(data.get('amount', 0))
+    if amount < MIN_DEPOSIT_USDT:
+        return jsonify({'ok': False, 'msg': 'min deposit 1 USDT'}), 400
+    uid = get_jwt_identity()
+    u = User.query.get(uid)
+    u.balance = dec(u.balance) + amount
+    db.session.commit()
+    return jsonify({'ok': True, 'msg': 'credited', 'balance': str(u.balance)})
+
+# ------------------ Positions ------------------
+@app.route('/api/positions/open', methods=['POST'])
+@jwt_required()
+def open_position():
+    data = request.get_json() or {}
+    side = (data.get('side') or '').upper()
+    notional = dec(data.get('notional', 0))
+    leverage = int(data.get('leverage', 1))
+    if side not in ['LONG', 'SHORT']:
+        return jsonify({'ok': False, 'msg': 'side must be LONG or SHORT'}), 400
+    if notional <= 0 or leverage <= 0:
+        return jsonify({'ok': False, 'msg': 'invalid notional/leverage'}), 400
+
+    uid = get_jwt_identity()
+    u = User.query.get(uid)
+
+    # calculate fee and margin
+    fee = (notional * FEE_RATE).quantize(Decimal('0.00000001'))
+    margin = (notional / dec(leverage)).quantize(Decimal('0.00000001'))
+    required = fee + margin
+    if dec(u.balance) < required:
+        return jsonify({'ok': False, 'msg': 'insufficient balance (need margin + fee)'}), 400
+
+    # deduct
+    u.balance = dec(u.balance) - required
+
+    # add revenue
+    rev = ExchangeRevenue.query.first()
+    if not rev:
+        rev = ExchangeRevenue(total_fee=0)
+        db.session.add(rev)
+    rev.total_fee = dec(rev.total_fee) + fee
+
+    price = get_btc_price()
+    pos = Position(user_id=uid, side=side, notional=notional, leverage=leverage, entry_price=price, margin=margin)
+    db.session.add(pos)
+    db.session.commit()
+
+    return jsonify({'ok': True, 'msg': 'position opened', 'position_id': pos.id, 'fee': str(fee), 'balance': str(u.balance)})
+
+@app.route('/api/positions/close/<int:pos_id>', methods=['POST'])
+@jwt_required()
+def close_position(pos_id):
+    uid = get_jwt_identity()
+    pos = Position.query.get(pos_id)
+    if not pos or pos.user_id != uid or pos.status != 'open':
+        return jsonify({'ok': False, 'msg': 'position not found'}), 404
+
+    price = get_btc_price()
+    entry = dec(pos.entry_price)
+    notional = dec(pos.notional)
+    lever = pos.leverage
+
+    # PnL (simplified): for LONG = (mark - entry)/entry * notional
+    change = (price - entry) / entry
+    pnl = (notional * change).quantize(Decimal('0.00000001'))
+    if pos.side == 'SHORT':
+        pnl = (-notional * change).quantize(Decimal('0.00000001'))
+
+    # deduct close fee
+    close_fee = (notional * FEE_RATE).quantize(Decimal('0.00000001'))
+
+    # payout: return margin + pnl - ...
+    payout = dec(pos.margin) + pnl - close_fee
+
+    u = User.query.get(uid)
+    u.balance = dec(u.balance) + payout
+
+    # add revenue
+    rev = ExchangeRevenue.query.first()
+    if not rev:
+        rev = ExchangeRevenue(total_fee=0)
+        db.session.add(rev)
+    rev.total_fee = dec(rev.total_fee) + close_fee
+
+    pos.status = 'closed'
+    db.session.add(pos)
+    db.session.commit()
+
+    return jsonify({'ok': True, 'msg': 'position closed', 'pnl': str(pnl), 'payout': str(payout), 'balance': str(u.balance)})
+
+# ------------------ Funding (P2P transfers) ------------------
+@app.route('/api/funding/calc', methods=['GET'])
+def calc_funding():
+    # Calculate open interest long & short
+    longs = db.session.query(db.func.sum(Position.notional)).filter_by(side='LONG', status='open').scalar() or 0
+    shorts = db.session.query(db.func.sum(Position.notional)).filter_by(side='SHORT', status='open').scalar() or 0
+    longs = dec(longs)
+    shorts = dec(shorts)
+    total = longs + shorts
+    if total == 0:
+        return jsonify({'ok': True, 'funding_rate': '0', 'direction': 'NONE'})
+
+    imbalance = longs - shorts
+    rate = (abs(imbalance) / total) * FUNDING_MAX_RATE
+    if rate > FUNDING_MAX_RATE:
+        rate = FUNDING_MAX_RATE
+    direction = 'LONG->SHORT' if imbalance > 0 else 'SHORT->LONG'
+
+    # record
+    fh = FundingHistory(funding_rate=rate, direction=direction)
+    db.session.add(fh)
+    db.session.commit()
+
+    return jsonify({'ok': True, 'funding_rate': str(rate), 'direction': direction, 'longs': str(longs), 'shorts': str(shorts)})
+
+@app.route('/api/funding/settle', methods=['POST'])
+def funding_settle():
+    # Settles funding: transfer amounts between users proportionally
+    # For demo: perform naive distribution based on notional share
+    data = request.get_json() or {}
+    # get latest funding
+    latest = FundingHistory.query.order_by(FundingHistory.id.desc()).first()
+    if not latest:
+        return jsonify({'ok': False, 'msg': 'no funding calc available'}), 400
+    rate = dec(latest.funding_rate)
+    if rate == 0:
+        return jsonify({'ok': True, 'msg': 'nothing to transfer'})
+
+    # compute for each open position: payer pays rate * notional, receiver receives proportionally
+    # Identify payer side
+    payer_side = 'LONG' if latest.direction == 'LONG->SHORT' else 'SHORT'
+    receiver_side = 'SHORT' if payer_side == 'LONG' else 'LONG'
+
+    payers = Position.query.filter_by(side=payer_side, status='open').all()
+    receivers = Position.query.filter_by(side=receiver_side, status='open').all()
+    total_payer_notional = sum([dec(p.notional) for p in payers])
+    total_receiver_notional = sum([dec(r.notional) for r in receivers])
+
+    if total_payer_notional == 0 or total_receiver_notional == 0:
+        return jsonify({'ok': False, 'msg': 'no counterparties'}), 400
+
+    transfers = []
+    for p in payers:
+        pay_amt = (dec(p.notional) * rate).quantize(Decimal('0.00000001'))
+        u = User.query.get(p.user_id)
+        # pay from user's balance (or margin). For demo, reduce balance
+        u.balance = dec(u.balance) - pay_amt
+        transfers.append({'from': u.username, 'amount': str(pay_amt)})
+
+    # distribute to receivers proportionally to their notional
+    for r in receivers:
+        share = dec(r.notional) / total_receiver_notional
+        recv_amt = (dec(total_payer_notional) * rate * share).quantize(Decimal('0.00000001'))
+        u2 = User.query.get(r.user_id)
+        u2.balance = dec(u2.balance) + recv_amt
+        transfers.append({'to': u2.username, 'amount': str(recv_amt)})
+
+    db.session.commit()
+    return jsonify({'ok': True, 'transfers': transfers})
+
+# ------------------ Misc ------------------
+@app.route('/api/me', methods=['GET'])
+@jwt_required()
+def me():
+    uid = get_jwt_identity()
+    u = User.query.get(uid)
+    return jsonify({'ok': True, 'username': u.username, 'balance': str(u.balance)})
+
+@app.route('/api/revenue', methods=['GET'])
+def revenue():
+    rev = ExchangeRevenue.query.first()
+    return jsonify({'ok': True, 'total_fee': str(rev.total_fee if rev else 0)})
+
+# ------------------ Bootstrap ------------------
+if __name__ == '__main__':
+    with app.app_context():
+        db.create_all()
+    app.run(host='0.0.0.0', port=int(os.getenv('PORT', 5000)), debug=True)
+```
+
+\--- backend/requirements.txt ---
+
+```
+Flask
+Flask-Cors
+Flask-Bcrypt
+Flask-JWT-Extended
+Flask-SQLAlchemy
+python-dotenv
+requests
+```
+
+\--- backend/.env.example ---
+
+```
+# copy to .env and edit
+DATABASE_URL=sqlite:///database.db
+JWT_SECRET=change_this_jwt_secret
+FEE_RATE=0.0005
+FUNDING_INTERVAL_SEC=60
+FUNDING_MAX_RATE=0.01
+MIN_DEPOSIT_USDT=1
+DEPOSIT_ADDRESS=0x0dc6ae5d05cd467fbef77cca8d52cde72939313d
+BINANCE_TICKER=https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT
+```
+
+\--- frontend/index.html ---
+
+```html
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Arbitrade PVP - Demo</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">Arbitrade PVP</div>
+    <div class="price">BTC: <span id="price">—</span></div>
+    <div class="auth"> <span id="who">Guest</span> </div>
+  </header>
+  <main>
+    <section class="card">
+      <h2>Akun</h2>
+      <div>Saldo: <b id="balance">0</b> USDT</div>
+      <div class="row">
+        <input id="reg_user" placeholder="username">
+        <input id="reg_pass" placeholder="password" type="password">
+        <button id="btnReg">Register</button>
+      </div>
+      <div class="row">
+        <input id="log_user" placeholder="username">
+        <input id="log_pass" placeholder="password" type="password">
+        <button id="btnLogin">Login</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Deposit</h2>
+      <div>Alamat (Arbitrum One): <code id="depositAddr">loading...</code></div>
+      <div class="row">
+        <input id="dep_amount" type="number" min="1" step="0.01" placeholder="amount">
+        <button id="btnDep">Credit (demo)</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Open Position</h2>
+      <div class="row">
+        <select id="side"><option value="LONG">LONG</option><option value="SHORT">SHORT</option></select>
+        <input id="notional" type="number" min="1" value="100">
+        <input id="lev" type="number" min="1" value="5">
+        <button id="btnOpen">Open</button>
+      </div>
+      <div id="open_msg"></div>
+    </section>
+
+    <section class="card">
+      <h2>Positions</h2>
+      <div id="positions">loading...</div>
+    </section>
+
+    <section class="card">
+      <h2>Funding</h2>
+      <div id="funding">loading...</div>
+      <div class="row">
+        <button id="btnCalcFunding">Calc Funding</button>
+        <button id="btnSettleFunding">Settle Funding</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Exchange Revenue</h2>
+      <div id="revenue">loading...</div>
+    </section>
+  </main>
+
+  <script>
+    const API = 'https://YOUR_BACKEND_DOMAIN_OR_LOCALHOST/api';
+  </script>
+  <script src="script.js"></script>
+</body>
+</html>
+```
+
+\--- frontend/style.css ---
+
+```css
+body{font-family:Inter,system-ui,Arial;background:#0d1520;color:#eaeff7;margin:0}
+header{display:flex;justify-content:space-between;padding:12px 20px;background:#121e2c}
+.brand{font-weight:700}
+.price{opacity:0.9}
+main{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:20px}
+.card{background:#1a2536;padding:16px;border-radius:10px;border:1px solid #233444}
+.row{display:flex;gap:8px;margin-top:8px}
+input,select,button{padding:8px;border-radius:8px;border:1px solid #2a3a4f;background:#0d1a2a;color:#eaeff7}
+button{background:#1e88e5;border:none;cursor:pointer}
+code{background:#0d1a2a;padding:4px;border-radius:6px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+```
+
+\--- frontend/script.js ---
+
+```javascript
+let API_BASE = (window.API && window.API !== 'undefined') ? window.API : (window.API || 'http://127.0.0.1:5000/api');
+let token = localStorage.getItem('token') || null;
+
+const el = id => document.getElementById(id);
+const headers = ()=> token ? { 'Content-Type':'application/json', 'Authorization':'Bearer '+token } : { 'Content-Type':'application/json' };
+
+async function req(path, opts={}){
+  if(!opts.headers) opts.headers = headers();
+  const r = await fetch(API_BASE + path, opts);
+  const j = await r.json();
+  if(!r.ok) throw new Error(j.msg || 'Request failed');
+  return j;
+}
+
+async function init(){
+  try{
+    const d = await req('/deposit/request', { method:'POST', body: JSON.stringify({}) });
+    el('depositAddr').textContent = d.address;
+  }catch(e){ console.log('deposit fail', e); }
+  loadPrice();
+  refresh();
+}
+
+async function loadPrice(){
+  try{
+    const r = await fetch('https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT');
+    const j = await r.json();
+    el('price').textContent = parseFloat(j.price).toLocaleString('en-US', {maximumFractionDigits:2});
+  }catch(e){ el('price').textContent = '—'; }
+}
+
+async function refresh(){
+  if(!token) return;
+  try{
+    const me = await req('/me', { method:'GET' });
+    el('who').textContent = me.username;
+    el('balance').textContent = parseFloat(me.balance).toFixed(4);
+
+    const rev = await req('/revenue', { method:'GET' });
+    el('revenue').textContent = rev.total_fee;
+
+    const pos = await req('/positions', { method:'GET' }).catch(()=>null);
+  }catch(e){ console.log(e); }
+}
+
+// register
+el('btnReg').onclick = async ()=>{
+  try{
+    const username = el('reg_user').value.trim();
+    const password = el('reg_pass').value.trim();
+    await req('/register', { method:'POST', body: JSON.stringify({ username, password }) });
+    alert('registered');
+  }catch(e){ alert(e.message); }
+}
+
+// login
+el('btnLogin').onclick = async ()=>{
+  try{
+    const username = el('log_user').value.trim();
+    const password = el('log_pass').value.trim();
+    const j = await req('/login', { method:'POST', body: JSON.stringify({ username, password }) });
+    token = j.token; localStorage.setItem('token', token);
+    await refresh();
+    alert('login ok');
+  }catch(e){ alert(e.message); }
+}
+
+// deposit credit demo
+el('btnDep').onclick = async ()=>{
+  try{
+    const amt = parseFloat(el('dep_amount').value || '0');
+    if(!amt || amt < 1) return alert('min 1');
+    const j = await req('/deposit/credit', { method:'POST', body: JSON.stringify({ amount: amt }) });
+    alert('credited: ' + j.balance);
+    await refresh();
+  }catch(e){ alert(e.message); }
+}
+
+// open position
+el('btnOpen').onclick = async ()=>{
+  try{
+    const side = el('side').value;
+    const notional = parseFloat(el('notional').value || '0');
+    const lev = parseInt(el('lev').value || '1');
+    const j = await req('/positions/open', { method:'POST', body: JSON.stringify({ side, notional, leverage: lev }) });
+    el('open_msg').textContent = j.msg + ' fee:' + j.fee;
+    await refresh();
+  }catch(e){ el('open_msg').textContent = e.message; }
+}
+
+// funding calc & settle
+el('btnCalcFunding').onclick = async ()=>{
+  try{
+    const j = await req('/funding/calc', { method:'GET' });
+    el('funding').textContent = `rate: ${j.funding_rate} dir: ${j.direction} longs:${j.longs} shorts:${j.shorts}`;
+  }catch(e){ alert(e.message); }
+}
+
+el('btnSettleFunding').onclick = async ()=>{
+  try{
+    const j = await req('/funding/settle', { method:'POST' });
+    alert('settled');
+    await refresh();
+  }catch(e){ alert(e.message); }
+}
+
+init();
+setInterval(loadPrice, 5000);
+setInterval(()=>{ req('/funding/calc').catch(()=>{}); }, 30000);
+```
+
+\--- README.md ---
+
+````md
+# Arbitrade PVP - Binance-style demo
+
+Simple demo repo: backend (Flask) + static frontend. Backend implements:
+- User register/login (JWT)
+- Deposit (demo manual credit endpoint)
+- Open/close positions (fee charged on open & close)
+- Funding calculation & settlement (P2P transfer between long/short)
+- Exchange revenue tracking
+
+## How to run backend
+
+1. Copy `backend/.env.example` to `backend/.env` and edit if needed.
+2. Create virtualenv & install:
+
+```bash
+python -m venv venv
+source venv/bin/activate  # or venv\Scripts\activate on Windows
+pip install -r backend/requirements.txt
+````
+
+3. Run backend:
+
+```bash
+cd backend
+python app.py
+```
+
+4. Edit `frontend/index.html` and set `API` variable to your backend domain (eg. `http://127.0.0.1:5000/api`).
+
+5. Serve frontend with GitHub Pages (push `frontend/` to repo root or gh-pages branch), or open `frontend/index.html` locally.
+
+## Notes & production cautions
+
+* This demo does NOT implement blockchain verification for deposits — it uses a manual `/deposit/credit` endpoint for testing. For production, integrate Arbiscan (or node) to verify incoming USDT transfers.
+* Funding and settlement logic is simplified for demonstration. Use audited formulas for production.
+* Add rate-limiting, input validation, logging, HTTPS, database backups.
+
+```
+```
